@@ -45,7 +45,7 @@ use std::cell::UnsafeCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::{Duration, Instant};
@@ -53,6 +53,8 @@ use std::time::{Duration, Instant};
 use crate::log;
 use crate::reactor::Reactor;
 use crate::signal;
+use crate::sys;
+use crate::uintr;
 
 // ── 全局执行器指针 ─────────────────────────────────────────────
 
@@ -309,6 +311,11 @@ pub struct Executor {
     completed_total: AtomicUsize,
     /// worker 内 task panic 的 payload，block_on 末尾重新抛出
     panicked: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    /// 0 号线程的 UINTR 接收 fd（-1 = 未启用/不可用），
+    /// 其它线程 register_sender 后即可 senduipi 到该线程
+    worker_uvec_fd: AtomicI32,
+    /// 0 号线程的 tid（-1 = 未启用）：SIOCUINTR 绑定的目标任务
+    worker0_tid: AtomicI32,
 }
 
 impl Executor {
@@ -332,11 +339,58 @@ impl Executor {
             spawned_total:   AtomicUsize::new(0),
             completed_total: AtomicUsize::new(0),
             panicked:       Mutex::new(None),
+            worker_uvec_fd: AtomicI32::new(-1),
+            worker0_tid:    AtomicI32::new(-1),
         })
     }
 
     pub fn max_workers(&self) -> usize {
         self.max_workers
+    }
+
+    /// 让 0 号线程（block_on 的调用线程）注册成用户态中断接收者：
+    ///   1. uintr_register_handler：注册中断入口（handler.c 的 ui_handler，
+    ///      回调 rust_interrupt_callback 置 WAKE_FLAG），flags 带
+    ///      WAITING_RECEIVER 以启用内核阻塞等待路径；
+    ///   2. uintr_vector_fd(向量 0)：创建本线程的接收 fd，其它线程
+    ///      register_sender 该 fd 后即可 senduipi 投递中断到本线程。
+    /// 注册成功后打开 UIF；失败只记日志，运行时行为保持原样（仍走 epoll）。
+    fn init_worker0_uintr(&self) {
+        if let Err(e) = uintr::register_handler_for_current_thread() {
+            crate::elog!("[UINTR] worker0 register_handler failed: {e}");
+            return;
+        }
+        match uintr::create_fd(uintr::UINTR_VECTOR) {
+            Ok(fd) => {
+                // 先发布 fd/tid 再打开 UIF：绑定方看到它们时接收者已就绪
+                self.worker_uvec_fd.store(fd, Ordering::Release);
+                self.worker0_tid.store(sys::gettid(), Ordering::Release);
+                // 允许向本线程投递用户态中断（UIF=1）
+                unsafe { uintr::stui() };
+                let fd = self.worker_uvec_fd.load(Ordering::Acquire);
+                let tid = self.worker0_tid.load(Ordering::Acquire);
+                log!(
+                    "[UINTR] worker0 receiver ready, tid={tid} uvec fd={fd} vector={}",
+                    uintr::UINTR_VECTOR
+                );
+            }
+            Err(e) => crate::elog!("[UINTR] worker0 create_fd failed: {e}"),
+        }
+    }
+
+    /// 把 TCP socket 绑定到 0 号线程的 UINTR 向量（SIOCUINTR）：
+    /// 之后该 socket 数据就绪（收到数据/新连接）时，内核直接向 0 号线程
+    /// 投递用户态中断（同时保留原有 sk_data_ready 唤醒语义）。
+    /// UINTR 未启用时静默跳过；绑定失败只记日志，不影响 socket 正常使用。
+    pub fn bind_tcp_uintr(&self, fd: std::os::unix::io::RawFd) {
+        let tid = self.worker0_tid.load(Ordering::Acquire);
+        if self.worker_uvec_fd.load(Ordering::Acquire) < 0 || tid <= 0 {
+            return;
+        }
+        match sys::ioctl_uintr_bind(fd, tid, uintr::UINTR_VECTOR as u32) {
+            Ok(()) => log!("[UINTR] SIOCUINTR bind fd={fd} tid={tid}"),
+            Err(e) => crate::elog!("[UINTR] SIOCUINTR bind fd={fd} tid={tid} failed: {e}"),
+        }
     }
 
     /// 添加后台任务；Future 必须 Send（可能被任意 worker poll）
@@ -484,6 +538,10 @@ impl Executor {
     {
         EXECUTOR_PTR.store(self as *const _ as *mut Executor, Ordering::Relaxed);
 
+        // 0 号线程（本线程）注册成 UINTR 接收者：之后内核/其它线程可向它
+        // 投递用户态中断，中断入口执行 rust_interrupt_callback（置 WAKE_FLAG）
+        self.init_worker0_uintr();
+
         // 没有专用 IO 线程：worker 0（本线程）队列空时亲自跑 epoll_wait。
         // 不预起动态 worker：队列一空就立即退出，预起只会白白创建再销毁，
         // 其余 worker 全部由 spawn 的扩容路径按需创建。
@@ -506,6 +564,12 @@ impl Executor {
             let _ = h.join();
         }
         self.reactor.shutdown();
+
+        // 退出汇总：累计接收到的用户态中断次数（由中断 handler 自增）
+        crate::elog!(
+            "[UINTR] total user interrupts received: {}",
+            uintr::IRQ_COUNT.load(Ordering::Relaxed)
+        );
 
         // task panic 传播给 block_on 调用者
         if let Some(p) = self.panicked.lock().unwrap().take() {
@@ -548,9 +612,10 @@ impl Executor {
                 let spawned = self.spawned_total.load(Ordering::Relaxed);
                 let done = self.completed_total.load(Ordering::Relaxed);
                 log!(
-                    "[STATUS] queue~{qlen} workers={workers}/{} spawned={spawned} completed={done} in-flight={}",
+                    "[STATUS] queue~{qlen} workers={workers}/{} spawned={spawned} completed={done} in-flight={} uintr_irq={}",
                     self.max_workers,
-                    spawned.saturating_sub(done)
+                    spawned.saturating_sub(done),
+                    uintr::IRQ_COUNT.load(Ordering::Relaxed)
                 );
             }
             match self.next_task(my_q) {

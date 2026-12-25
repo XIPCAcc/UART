@@ -35,6 +35,9 @@ impl AsyncTcpStream {
             }
         };
         let fd = sys::tcp_connect_v4(*v4.ip(), v4.port())?;
+        // 绑定到主线程（0 号线程）的 UINTR 向量：对端数据到达时内核直接
+        // 投递用户态中断，唤醒主线程收割 epoll（原 waitqueue 语义不变）
+        executor().bind_tcp_uintr(fd);
         // 加入 epoll（初始关注 EPOLLIN；connect 完成等 EPOLLOUT 由 ConnectFuture 注册）
         executor().reactor.add(fd)?;
         ConnectFuture { fd, registered: false }.await?;
@@ -43,6 +46,8 @@ impl AsyncTcpStream {
 
     /// 包装 accept 得到的已连接 fd：注册进 epoll 即可读写，无需等 EPOLLOUT
     fn from_accepted(fd: RawFd) -> io::Result<Self> {
+        // 绑定到主线程的 UINTR 向量：该连接上有数据到达时内核投递用户态中断
+        executor().bind_tcp_uintr(fd);
         executor().reactor.add(fd)?;
         Ok(AsyncTcpStream { fd })
     }
@@ -83,6 +88,9 @@ impl AsyncTcpListener {
             }
         };
         let fd = sys::tcp_listen_v4(*v4.ip(), v4.port(), 128)?;
+        // 绑定到主线程的 UINTR 向量：新连接到达（accept 队列非空）时
+        // 内核向主线程投递用户态中断
+        executor().bind_tcp_uintr(fd);
         // 加入 epoll（ET，关注可读 = 有新连接到达）
         executor().reactor.add(fd)?;
         Ok(AsyncTcpListener { fd })

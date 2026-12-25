@@ -1,6 +1,6 @@
 // Raw FFI bindings to libc -- no external crate needed.
 // 爬虫守护进程的 TCP/epoll 系统调用通过直接调用 Linux libc 函数实现，不依赖任何第三方 crate。
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_int, c_long, c_ulong, c_void};
 use std::io;
 
 // ── epoll ────────────────────────────────────────────────────
@@ -46,6 +46,21 @@ impl EpollEvent {
     }
 }
 
+// ── UINTR socket 绑定（SIOCUINTR）────────────────────────────
+/// SIOCUINTR = SIOCPROTOPRIVATE(0x89E0) + 2（include/uapi/linux/sockios.h）
+/// 把 inet（TCP/UDP）socket 绑定到指定线程的 UINTR 接收者：数据就绪
+/// （sock_def_readable）时内核向该任务投递 uvec 号用户态中断。
+pub const SIOCUINTR: c_ulong = 0x89E2;
+
+/// SIOCUINTR 的参数（内核 struct sock_uintr_bind）
+#[repr(C)]
+pub struct SockUintrBind {
+    /// 接收者线程 tid（find_task_by_vpid 查找；0 表示解绑）
+    pub pid:  i32,
+    /// 接收者已用 uintr_vector_fd 注册的向量号（0..63）
+    pub uvec: u32,
+}
+
 // ── signals ─────────────────────────────────────────────────
 // SIGINT:  中断信号（Ctrl+C 产生），用于优雅退出
 // SIGTERM: 终止信号（systemctl stop 发送），用于优雅退出
@@ -84,6 +99,10 @@ extern "C" {
     pub fn listen(fd: c_int, backlog: c_int) -> c_int;
     // accept4: 同 accept，但可用 flags 直接建非阻塞 fd（省每连接两次 fcntl）
     pub fn accept4(fd: c_int, addr: *mut SockaddrIn, addrlen: *mut u32, flags: c_int) -> c_int;
+    // ioctl: SIOCUINTR 传 struct SockUintrBind*
+    pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    // syscall: 仅用于取 tid（gettid = 186）
+    pub fn syscall(num: c_long, ...) -> c_long;
 
 }
 
@@ -234,6 +253,24 @@ pub fn socket_error(fd: c_int) -> io::Result<i32> {
     } else {
         Ok(val)
     }
+}
+
+/// 把 TCP socket 绑定到 tid 的 UINTR 向量（pid = 0 解绑）。
+/// 目标 tid 必须已注册 handler 且 uvec 已由 uintr_vector_fd 注册，否则 EINVAL；
+/// 内核未启用 socket 通知（kernel.uintr_mode=0）时返回 EOPNOTSUPP。
+pub fn ioctl_uintr_bind(fd: c_int, pid: i32, uvec: u32) -> io::Result<()> {
+    let arg = SockUintrBind { pid, uvec };
+    let r = unsafe { ioctl(fd, SIOCUINTR, &arg as *const SockUintrBind) };
+    if r < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// 当前线程 tid（syscall 186）：SIOCUINTR 需要线程 id 而非进程 tgid
+pub fn gettid() -> i32 {
+    unsafe { syscall(186) as i32 }
 }
 
 

@@ -7,6 +7,7 @@ mod reactor;
 mod signal;
 mod sys;
 mod tcp;
+mod uintr;
 
 use crate::error::AppError;
 

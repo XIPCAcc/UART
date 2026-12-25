@@ -5,6 +5,10 @@ edition = "2021"
 
 [dependencies]
 
+[build-dependencies]
+# build.rs 用它把 handler.c（-muintr 的 UINTR 入口）编进本 crate
+cc = "1.13.0"
+
 [features]
 # 默认关闭详细日志（log! 编译为空，零格式化、零 write 系统调用）；
 # 调试时 cargo build --features verbose-log。基准测试必须用默认构建。
