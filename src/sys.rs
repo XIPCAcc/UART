@@ -56,10 +56,22 @@ pub const SIOCUINTR: c_ulong = 0x89E2;
 #[repr(C)]
 pub struct SockUintrBind {
     /// 接收者线程 tid（find_task_by_vpid 查找；0 表示解绑）
-    pub pid:  i32,
+    pub pid:    i32,
     /// 接收者已用 uintr_vector_fd 注册的向量号（0..63）
-    pub uvec: u32,
+    pub uvec:   u32,
+    /// 应用私有标识：内核在该 socket 就绪时原样写入共享页（0 被内核拒绝）。
+    /// 本运行时传 &ConnWake（连接对象地址），中断里据此直接定位等待者
+    pub cookie: u64,
 }
+
+/// uvecfd 共享就绪页（内核 arch/x86/include/uapi/asm/uintr.h）
+pub const UINTR_SOCK_READY_WORDS: usize = 8;
+pub const UINTR_SOCK_READY_SLOTS: usize = 480;
+pub const UINTR_READY_PAGE_SIZE: usize = 4096;
+
+pub const PROT_READ: c_int = 1;
+pub const PROT_WRITE: c_int = 2;
+pub const MAP_SHARED: c_int = 1;
 
 // ── signals ─────────────────────────────────────────────────
 // SIGINT:  中断信号（Ctrl+C 产生），用于优雅退出
@@ -103,6 +115,15 @@ extern "C" {
     pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     // syscall: 仅用于取 tid（gettid = 186）
     pub fn syscall(num: c_long, ...) -> c_long;
+    // mmap: 映射 uvecfd 的共享就绪页（内核要求由接收者线程自己调用）
+    pub fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        offset: i64,
+    ) -> *mut c_void;
 
 }
 
@@ -258,13 +279,33 @@ pub fn socket_error(fd: c_int) -> io::Result<i32> {
 /// 把 TCP socket 绑定到 tid 的 UINTR 向量（pid = 0 解绑）。
 /// 目标 tid 必须已注册 handler 且 uvec 已由 uintr_vector_fd 注册，否则 EINVAL；
 /// 内核未启用 socket 通知（kernel.uintr_mode=0）时返回 EOPNOTSUPP。
-pub fn ioctl_uintr_bind(fd: c_int, pid: i32, uvec: u32) -> io::Result<()> {
-    let arg = SockUintrBind { pid, uvec };
+pub fn ioctl_uintr_bind(fd: c_int, pid: i32, uvec: u32, cookie: u64) -> io::Result<()> {
+    let arg = SockUintrBind { pid, uvec, cookie };
     let r = unsafe { ioctl(fd, SIOCUINTR, &arg as *const SockUintrBind) };
     if r < 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+/// 映射 uvecfd 的共享就绪页（一页，PROT_READ|PROT_WRITE, MAP_SHARED）。
+/// 内核 uvecfd_mmap 要求调用者就是该向量的接收者线程。
+pub fn map_ready_page(fd: c_int) -> io::Result<*mut u8> {
+    let p = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            UINTR_READY_PAGE_SIZE,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if p as isize == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(p as *mut u8)
     }
 }
 

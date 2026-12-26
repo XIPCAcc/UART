@@ -67,6 +67,16 @@ pub(crate) fn executor() -> &'static Executor {
     unsafe { &*p }
 }
 
+/// 中断上下文安全版：executor 未初始化时返回 None（handler 里不能 assert）
+pub(crate) fn executor_opt() -> Option<&'static Executor> {
+    let p = EXECUTOR_PTR.load(Ordering::Relaxed);
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { &*p })
+    }
+}
+
 /// worker 0 阻塞在 epoll_wait 的超时上限（ms）：
 /// 保证 SIGINT/SIGTERM 最迟在该间隔内被检查到
 const WORKER_IO_WAIT_MS: i32 = 10000;
@@ -316,6 +326,12 @@ pub struct Executor {
     worker_uvec_fd: AtomicI32,
     /// 0 号线程的 tid（-1 = 未启用）：SIOCUINTR 绑定的目标任务
     worker0_tid: AtomicI32,
+    /// 待延迟释放的任务引用（连接槽位更换/关闭时换下的旧 Arc<Task>）。
+    /// handler 可能已取到 cookie 但尚未解引用，直接 decrement 会 UAF；
+    /// 由 worker 0 在 CLUI 临界区内统一 drop（CLUI 期间 handler 不可能运行）
+    retire: Ring,
+    /// retire 环满被丢弃（泄漏）的引用计数（观测用，正常应恒为 0）
+    retired_dropped: AtomicUsize,
 }
 
 impl Executor {
@@ -341,6 +357,8 @@ impl Executor {
             panicked:       Mutex::new(None),
             worker_uvec_fd: AtomicI32::new(-1),
             worker0_tid:    AtomicI32::new(-1),
+            retire: Ring::new(1024),
+            retired_dropped: AtomicUsize::new(0),
         })
     }
 
@@ -362,6 +380,9 @@ impl Executor {
         }
         match uintr::create_fd(uintr::UINTR_VECTOR) {
             Ok(fd) => {
+                // 映射内核的共享就绪页（新内核支持；旧内核 mmap 失败则退回
+                // 单槽唤醒路径）。mmap 必须由接收者线程自己做，此刻正是。
+                let mapped = uintr::map_ready_area(fd);
                 // 先发布 fd/tid 再打开 UIF：绑定方看到它们时接收者已就绪
                 self.worker_uvec_fd.store(fd, Ordering::Release);
                 self.worker0_tid.store(sys::gettid(), Ordering::Release);
@@ -370,8 +391,9 @@ impl Executor {
                 let fd = self.worker_uvec_fd.load(Ordering::Acquire);
                 let tid = self.worker0_tid.load(Ordering::Acquire);
                 log!(
-                    "[UINTR] worker0 receiver ready, tid={tid} uvec fd={fd} vector={}",
-                    uintr::UINTR_VECTOR
+                    "[UINTR] worker0 receiver ready, tid={tid} uvec fd={fd} vector={} ready_page={}",
+                    uintr::UINTR_VECTOR,
+                    if mapped { "yes" } else { "no" }
                 );
             }
             Err(e) => crate::elog!("[UINTR] worker0 create_fd failed: {e}"),
@@ -381,16 +403,143 @@ impl Executor {
     /// 把 TCP socket 绑定到 0 号线程的 UINTR 向量（SIOCUINTR）：
     /// 之后该 socket 数据就绪（收到数据/新连接）时，内核直接向 0 号线程
     /// 投递用户态中断（同时保留原有 sk_data_ready 唤醒语义）。
-    /// UINTR 未启用时静默跳过；绑定失败只记日志，不影响 socket 正常使用。
-    pub fn bind_tcp_uintr(&self, fd: std::os::unix::io::RawFd) {
+    /// cookie 传连接对象地址：内核在其共享就绪页里原样写下它，中断里据此
+    /// 直接定位该连接的等待者，无需再查任何表。
+    /// 返回 true 表示该 fd 已真正交给 UINTR 路径（调用方据此不再用 epoll
+    /// 唤醒可读任务，保证两条唤醒路径互斥）；失败/未启用时返回 false，
+    /// 调用方退回 epoll 路径。
+    pub fn bind_tcp_uintr(
+        &self,
+        fd: std::os::unix::io::RawFd,
+        conn: &'static uintr::ConnWake,
+    ) -> bool {
         let tid = self.worker0_tid.load(Ordering::Acquire);
-        if self.worker_uvec_fd.load(Ordering::Acquire) < 0 || tid <= 0 {
+        if self.worker_uvec_fd.load(Ordering::Acquire) < 0
+            || tid <= 0
+            || !uintr::ready_page_active()
+        {
+            return false;
+        }
+        let cookie = conn as *const uintr::ConnWake as u64;
+        match sys::ioctl_uintr_bind(fd, tid, uintr::UINTR_VECTOR as u32, cookie) {
+            Ok(()) => {
+                log!("[UINTR] SIOCUINTR bind fd={fd} tid={tid} cookie={:#x}", cookie);
+                true
+            }
+            Err(e) => {
+                crate::elog!("[UINTR] SIOCUINTR bind fd={fd} tid={tid} failed: {e}");
+                false
+            }
+        }
+    }
+
+    /// 解绑（fd 关闭前调用）：内核清掉共享页里该 slot 的就绪位与 cookie
+    pub fn unbind_tcp_uintr(&self, fd: std::os::unix::io::RawFd) {
+        if self.worker_uvec_fd.load(Ordering::Acquire) < 0 {
             return;
         }
-        match sys::ioctl_uintr_bind(fd, tid, uintr::UINTR_VECTOR as u32) {
-            Ok(()) => log!("[UINTR] SIOCUINTR bind fd={fd} tid={tid}"),
-            Err(e) => crate::elog!("[UINTR] SIOCUINTR bind fd={fd} tid={tid} failed: {e}"),
+        if let Err(e) = sys::ioctl_uintr_bind(fd, 0, 0, 0) {
+            log!("[UINTR] SIOCUINTR unbind fd={fd}: {e}");
         }
+    }
+
+    /// 把"当前阻塞在某连接上的任务"发布到该连接的 ConnWake 槽位。
+    /// 槽位持有一份强引用，保证 handler 里取到的指针有效；换下的旧引用
+    /// 不立即释放，而是进 retire 环由 worker 0 在 CLUI 临界区内回收。
+    pub fn publish_wake_target(&self, conn: &'static uintr::ConnWake, w: &Waker) {
+        let ptr = w.data() as usize;
+        if ptr == 0 || conn.task.load(Ordering::Acquire) == ptr {
+            return;
+        }
+        // 安全性：ptr 来自本运行时的 task_waker（Arc<Task> 裸指针）
+        unsafe { Arc::increment_strong_count(ptr as *const Task) };
+        let prev = conn.task.swap(ptr, Ordering::AcqRel);
+        if prev != 0 && prev != ptr {
+            self.retire_push(prev);
+        }
+    }
+
+    /// 连接关闭：清空槽位并把等待者引用交给 retire 环
+    pub fn release_wake_target(&self, conn: &'static uintr::ConnWake) {
+        conn.fd.store(-1, Ordering::Release);
+        let prev = conn.task.swap(0, Ordering::AcqRel);
+        if prev != 0 {
+            self.retire_push(prev);
+        }
+    }
+
+    fn retire_push(&self, ptr: usize) {
+        if !self.retire.try_push_ptr(ptr) {
+            self.retired_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 回收延迟释放的任务引用。只在 worker 0 的正常上下文调用：
+    /// CLUI 期间本线程不会进 handler，因此不会与"已取到 cookie 尚未解引用"
+    /// 的中断路径冲突（vivt 只在 0 号线程注册，故单线程保护即足够）。
+    fn drain_retire(&self) {
+        unsafe { uintr::clui() };
+        while let Some(t) = self.retire.pop() {
+            drop(t);
+        }
+        unsafe { uintr::stui() };
+    }
+
+    /// 中断上下文里把任务直接置为可运行并推进 worker 0 的本地队列。
+    /// 只允许：原子 CAS + 无锁 try_push（不自旋）；不做日志、不分配、不扩缩容，
+    /// 也**绝不在中断里 drop Arc**（避免触发 drop_slow 里的释放/用户代码）。
+    /// 任何"用不上这份引用"的路径都把裸指针交给 retire 环，由 worker 0 回收。
+    /// 返回 true 表示本次确实把任务置为 QUEUED 并成功入队。
+    pub fn wake_task_from_irq(&self, ptr: usize) -> bool {
+        if ptr == 0 {
+            return false;
+        }
+        // 先加一份强引用：槽位可能正被别的线程替换/清空，引用保证期间对象有效
+        unsafe { Arc::increment_strong_count(ptr as *const Task) };
+        let task = unsafe { &*(ptr as *const Task) };
+
+        let mut s = task.state.load(Ordering::Acquire);
+        loop {
+            if s & ST_DONE != 0 {
+                self.retire_push(ptr);
+                return false;
+            }
+            if s & ST_POLLING != 0 {
+                // 正被 poll：只置 RESCHED，由 poll 方结束后重新入队
+                let ok = task
+                    .state
+                    .compare_exchange(s, s | ST_RESCHED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
+                self.retire_push(ptr);
+                return ok;
+            }
+            if s & ST_QUEUED != 0 {
+                self.retire_push(ptr);
+                return false;
+            }
+            match task
+                .state
+                .compare_exchange_weak(s, ST_QUEUED, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(x) => s = x,
+            }
+        }
+
+        self.queued_total.fetch_add(1, Ordering::Relaxed);
+        // 把这份强引用直接交给队列（不构造 Arc，避免任何 drop 路径）
+        let pushed = match self.locals.first() {
+            Some(local) => local.try_push_ptr(ptr),
+            None => false,
+        };
+        if !pushed {
+            // 环满（正常不会发生）：回退状态并交 retire 环，交给 epoll 路径兜底
+            self.queued_total.fetch_sub(1, Ordering::Relaxed);
+            task.state.store(0, Ordering::Release);
+            self.retire_push(ptr);
+            return false;
+        }
+        true
     }
 
     /// 添加后台任务；Future 必须 Send（可能被任意 worker poll）
@@ -567,8 +716,11 @@ impl Executor {
 
         // 退出汇总：累计接收到的用户态中断次数（由中断 handler 自增）
         crate::elog!(
-            "[UINTR] total user interrupts received: {}",
-            uintr::IRQ_COUNT.load(Ordering::Relaxed)
+            "[UINTR] total user interrupts received: {} handler_wakes={} last_ready_fd={} stale_cookie={}",
+            uintr::IRQ_COUNT.load(Ordering::Relaxed),
+            uintr::HANDLER_WAKE_COUNT.load(Ordering::Relaxed),
+            uintr::LAST_READY_FD.load(Ordering::Relaxed),
+            uintr::STALE_COOKIE_COUNT.load(Ordering::Relaxed)
         );
 
         // task panic 传播给 block_on 调用者
@@ -604,6 +756,10 @@ impl Executor {
             if self.is_shutdown.load(Ordering::Acquire) {
                 return;
             }
+            // 回收连接槽位换下的任务引用（仅 0 号线程：它才是 UINTR 接收者）
+            if id == 0 {
+                self.drain_retire();
+            }
             // worker 0 周期打印运行状态（队列深度/worker 数/任务计数）
             if id == 0 && last_status.elapsed() >= STATUS_INTERVAL {
                 last_status = Instant::now();
@@ -612,10 +768,13 @@ impl Executor {
                 let spawned = self.spawned_total.load(Ordering::Relaxed);
                 let done = self.completed_total.load(Ordering::Relaxed);
                 log!(
-                    "[STATUS] queue~{qlen} workers={workers}/{} spawned={spawned} completed={done} in-flight={} uintr_irq={}",
+                    "[STATUS] queue~{qlen} workers={workers}/{} spawned={spawned} completed={done} in-flight={} uintr_irq={} irq_wakes={} last_ready_fd={} stale_cookie={}",
                     self.max_workers,
                     spawned.saturating_sub(done),
-                    uintr::IRQ_COUNT.load(Ordering::Relaxed)
+                    uintr::IRQ_COUNT.load(Ordering::Relaxed),
+                    uintr::HANDLER_WAKE_COUNT.load(Ordering::Relaxed),
+                    uintr::LAST_READY_FD.load(Ordering::Relaxed),
+                    uintr::STALE_COOKIE_COUNT.load(Ordering::Relaxed)
                 );
             }
             match self.next_task(my_q) {
@@ -644,20 +803,17 @@ impl Executor {
                     continue;
                 }
             }
-            // ── 忙时 tick：worker 0 队列持续非空时也要周期驱动 reactor ──
-            // 否则等 epoll 事件（网络/串口）的任务会被源源不断的
-            // 就绪任务饿死。timeout=0 是非阻塞收割，不影响任务吞吐，
-            // 只有距上次 tick 满 IO_TICK 才做一次（~1 次/ms）。
-            if id == 0 && last_io_tick.elapsed() >= IO_TICK {
-                let alive = self.reactor.wait(0);
-                last_io_tick = Instant::now();
-                if !alive || self.is_shutdown.load(Ordering::Acquire) {
-                    return;
-                }
-                if signal::TERM.load(Ordering::Relaxed) {
-                    self.reactor.wake_all();
-                }
-            }
+            // 对于支持用户态中断的场景，worker 0 队列持续非空时不需要周期驱动 reactor
+            // if id == 0 && last_io_tick.elapsed() >= IO_TICK {
+            //     let alive = self.reactor.wait(0);
+            //     last_io_tick = Instant::now();
+            //     if !alive || self.is_shutdown.load(Ordering::Acquire) {
+            //         return;
+            //     }
+            //     if signal::TERM.load(Ordering::Relaxed) {
+            //         self.reactor.wake_all();
+            //     }
+            // }
         }
     }
 

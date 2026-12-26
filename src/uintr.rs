@@ -20,7 +20,7 @@
 use std::ffi::{c_char, c_int, c_long};
 use std::io;
 use std::os::unix::io::RawFd;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// 全局唤醒标志：中断处理程序置 1，休眠方在 CLUI 临界区内 swap(0) 消费。
 /// 目前 worker 0 与 I/O 线程共用（两者都被 UINTR 唤醒后都要重扫队列/epoll，
@@ -30,6 +30,103 @@ pub static WAKE_FLAG: AtomicU8 = AtomicU8::new(0);
 
 /// 累计已接收的用户态中断次数（handler 内自增，供观测：STATUS 行打印）
 pub static IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
+
+// ── 连接粒度的中断唤醒（cookie = &ConnWake）──────────────────
+/// 每个被 UINTR 绑定的 socket 对应一个 ConnWake，地址即内核共享页里的
+/// cookie。中断上下文解引用它即可同时拿到 fd（校验/打点）与等待者。
+///
+/// 生命周期：由对象池回收复用，**永不还给分配器**——handler 可能已从共享
+/// 页取到 cookie 但尚未解引用，此时若另一线程解绑并释放内存就 UAF。
+/// fd = -1 表示空闲槽，可被新连接复用。
+#[repr(C)]
+pub struct ConnWake {
+    /// socket fd；-1 = 槽位空闲（handler 见到直接跳过）
+    pub fd:   AtomicI32,
+    /// 当前在该 fd 上阻塞的任务（Arc<Task> 裸指针，0 = 无等待者）
+    pub task: AtomicUsize,
+}
+
+impl ConnWake {
+    pub fn new(fd: RawFd) -> Self {
+        ConnWake {
+            fd:   AtomicI32::new(fd),
+            task: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// 内核 uvecfd 共享就绪页（arch/x86/include/uapi/asm/uintr.h）
+#[repr(C)]
+struct SockReadyArea {
+    ready:    [u64; crate::sys::UINTR_SOCK_READY_WORDS],
+    cookies:  [u64; crate::sys::UINTR_SOCK_READY_SLOTS],
+    reserved: [u64; 24],
+}
+
+/// 已映射的就绪页；空指针 = 当前内核不支持（退回 WAKE_FLAG 唤醒路径）
+static READY_AREA: AtomicPtr<SockReadyArea> = AtomicPtr::new(std::ptr::null_mut());
+
+/// 中断直唤醒成功次数（handler 内自增，证明唤醒发生在中断上下文）
+#[allow(dead_code)] // 供观测/后续 STATUS 打印
+pub static HANDLER_WAKE_COUNT: AtomicU64 = AtomicU64::new(0);
+/// 最近一次由 cookie 解出的 fd（-1 表示尚未发生；用于验证 fd 身份正确）
+pub static LAST_READY_FD: AtomicI32 = AtomicI32::new(-1);
+/// 取了 cookie 但对应槽位已空闲（陈旧 cookie）的次数
+#[allow(dead_code)]
+pub static STALE_COOKIE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// 映射 uvecfd 的共享就绪页。必须由接收者线程自己调用（内核校验
+/// upid_ctx->task == current）；旧内核没有该 mmap 实现时返回 false。
+pub fn map_ready_area(uvec_fd: RawFd) -> bool {
+    match crate::sys::map_ready_page(uvec_fd) {
+        Ok(p) => {
+            READY_AREA.store(p as *mut SockReadyArea, Ordering::Release);
+            true
+        }
+        Err(e) => {
+            crate::elog!("[UINTR] ready page mmap failed ({e}), fallback to wake flag");
+            false
+        }
+    }
+}
+
+/// 共享就绪页是否已映射（映射成功才具备中断直唤醒能力；
+/// 否则只能退回 epoll 路径）
+pub fn ready_page_active() -> bool {
+    !READY_AREA.load(Ordering::Acquire).is_null()
+}
+
+/// 领取共享页里所有就绪 cookie（原子 fetch-and-clear），逐个交给回调。
+/// 中断上下文安全：只有普通读写 + 原子操作；刻意不用临时数组
+/// （`[u64; 16]` 的批量初始化会被编译成 XMM 存取，而 UINTR 只保存通用
+/// 寄存器，碰 XMM 会破坏被中断代码的现场）。
+///
+/// # Safety
+/// 调用方需保证 area 非空且页已映射
+unsafe fn claim_ready_visit(area: *mut SockReadyArea, mut visit: impl FnMut(u64)) {
+    for word in 0..crate::sys::UINTR_SOCK_READY_WORDS {
+        let w = unsafe { &*((&(*area).ready[word]) as *const u64 as *const AtomicU64) };
+        if w.load(Ordering::Relaxed) == 0 {
+            continue;
+        }
+        let mut bits = w.fetch_and(0, Ordering::AcqRel);
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let slot = word * 64 + bit;
+            if slot >= crate::sys::UINTR_SOCK_READY_SLOTS {
+                continue;
+            }
+            let ck = unsafe {
+                (&*((&(*area).cookies[slot]) as *const u64 as *const AtomicU64))
+                    .load(Ordering::Acquire)
+            };
+            if ck != 0 {
+                visit(ck);
+            }
+        }
+    }
+}
 
 /// UINTR 栈帧（必须与内核布局一致）
 #[repr(C)]
@@ -99,11 +196,35 @@ pub fn register_sender(fd: RawFd) -> io::Result<u64> {
     Ok(r as u64)
 }
 
-/// handler.c 的中断回调：中断上下文只能做无锁原子写（不分配、不打印）
+/// handler.c 的中断回调：中断上下文只能做无锁原子操作（不分配、不打印）
 #[no_mangle]
 pub extern "C" fn rust_interrupt_callback(_handler_name: *const c_char, _vector: u64) {
-    // 计数只用于观测；中断上下文不能格式化/写日志，故由 worker 0 周期打印
+    // 计数只用于观测；中断上下文不能格式化/写日志
     IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+
+    // 共享就绪页可用时：领 cookie → 解出连接对象 → 直接唤醒其等待者。
+    // 全程只有整型原子操作；任何异常都退化为下面的 WAKE_FLAG 路径。
+    let area = READY_AREA.load(Ordering::Acquire);
+    if !area.is_null() {
+        if let Some(ex) = crate::executor::executor_opt() {
+            unsafe {
+                claim_ready_visit(area, |ck| {
+                    let conn = &*(ck as *const ConnWake);
+                    let fd = conn.fd.load(Ordering::Acquire);
+                    if fd < 0 {
+                        STALE_COOKIE_COUNT.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    LAST_READY_FD.store(fd, Ordering::Relaxed);
+                    let task = conn.task.load(Ordering::Acquire);
+                    if task != 0 && ex.wake_task_from_irq(task) {
+                        HANDLER_WAKE_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        }
+    }
+
     WAKE_FLAG.store(1, Ordering::Release);
 }
 
